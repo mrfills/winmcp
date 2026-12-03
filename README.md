@@ -1,10 +1,109 @@
 # Windows Server Diagnostics MCP
 
-Локальный MCP-сервер для Windows Server 2022 Standard. Работает на встроенном Windows PowerShell 5.1 через stdio. Python, Node.js и сторонние модули PowerShell для запуска сервера не требуются.
+MCP-сервер для Windows Server 2022 Standard. Работает на встроенном Windows PowerShell 5.1 через Streamable HTTP или stdio. Python, Node.js и сторонние модули PowerShell для запуска сервера не требуются.
 
-## Подключение
+## Подключение Codex к Windows Server по HTTP
 
-Расположите четыре файла .ps1 из корня проекта в одной папке. MCP-клиент должен запускать этот процесс и передавать запросы через stdin.
+Codex на рабочем компьютере обращается к Windows Server по адресу вида https://rds01.example.internal:8765/mcp/. Запросы выполняются на сервере под учётной записью процесса MCP. Вызов с target=local проверяет этот Windows Server.
+
+### Обновление существующей установки
+
+1. Остановите только процесс или задание WinMCP. Сохраните резервную копию его скриптов и локального `winmcp.config.json`, если он есть.
+2. Замените все пять файлов `.ps1` из корня репозитория одновременно. Не перезаписывайте локальный конфиг и не переносите файл токена в папку проекта.
+3. Запустите WinMCP снова. Если вы уже используете stdio, менять клиентский конфиг не нужно. Для перехода на HTTP настройте сервер и клиент по шагам ниже.
+
+### Установка на Windows Server
+
+1. Скопируйте файлы Start-WindowsDiagnosticsMcp.ps1, McpHttpTransport.ps1, Collect-WindowsDiagnostics.ps1, Read-WindowsInventory.ps1 и IncidentAnalysis.ps1 в C:\WinMCP. Для диагностики одного сервера JSON-конфигурация не нужна. Если требуется чтение файловых журналов, укажите их каталоги в winmcp.config.json.
+2. Выберите служебную учётную запись Windows с необходимыми правами чтения. В PowerShell администратора зарезервируйте точный URL для этой записи. В командах ниже замените тестовые имя сервера, учётную запись и IP компьютера с Codex на реальные значения.
+
+~~~powershell
+$url = 'https://rds01.example.internal:8765/mcp/'
+$account = 'EXAMPLE\WinMcpSvc'
+$codexAddress = '192.0.2.25'
+
+netsh.exe http add urlacl "url=$url" "user=$account" listen=yes
+
+New-NetFirewallRule -Name 'WinMcp-HTTP' -DisplayName 'WinMCP Streamable HTTP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress $codexAddress -Profile Domain,Private
+~~~
+
+Используйте то же имя хоста, порт и завершающий слеш в резервировании Windows, в команде запуска и в Codex. Если правило для этого порта уже настроено, сверяйте его область с вашим сегментом управления. Для подключения с другого компьютера используйте HTTPS в сети управления или через VPN. Не открывайте порт в интернет. Установите в `LocalMachine\My` серверный сертификат с закрытым ключом и DNS-именем из URL. Убедитесь, что Codex доверяет этому сертификату. Перед запуском проверьте привязку и, если её ещё нет, создайте её из PowerShell администратора:
+
+~~~powershell
+$binding = 'rds01.example.internal:8765'
+netsh.exe http show sslcert "hostnameport=$binding"
+# Только если этого сопоставления ещё нет:
+$thumbprint = 'ОТПЕЧАТОК_СЕРТИФИКАТА_БЕЗ_ПРОБЕЛОВ'
+$appId = '{' + [guid]::NewGuid().ToString() + '}'
+netsh.exe http add sslcert "hostnameport=$binding" "certhash=$thumbprint" "appid=$appId" certstorename=MY
+~~~
+
+Обычный HTTP оставьте для проверки на `localhost`: он не шифрует токен и данные. [Резервирование URL и привязка TLS в Windows](https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-http)
+
+3. Создайте токен в новой защищённой папке. Следующий пример выдаёт чтение служебной записи и полный доступ SYSTEM и локальным администраторам. Доставьте токен на компьютер с Codex через принятый у вас канал передачи секретов.
+
+~~~powershell
+$tokenDir = 'C:\ProgramData\WinMCP-Secrets'
+New-Item -ItemType Directory -Path $tokenDir -ErrorAction Stop | Out-Null
+icacls.exe $tokenDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "$($account):(OI)(CI)RX"
+if ($LASTEXITCODE -ne 0) { throw 'Failed to set token directory permissions.' }
+
+$bytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+$token = [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
+Set-Content -LiteralPath (Join-Path $tokenDir 'bearer-token.txt') -Value $token -Encoding Ascii -NoNewline
+~~~
+
+4. Запустите сервер под выбранной учётной записью. Для постоянной работы используйте эту же команду как действие задания планировщика с запуском при старте Windows от имени служебной записи.
+
+~~~powershell
+powershell.exe -NoLogo -NoProfile -NonInteractive -File "C:\WinMCP\Start-WindowsDiagnosticsMcp.ps1" -Transport http -ListenUrl "https://rds01.example.internal:8765/mcp/" -TokenFile "C:\ProgramData\WinMCP-Secrets\bearer-token.txt"
+~~~
+
+Вместо файла процесс MCP может взять токен из переменной среды WINMCP_BEARER_TOKEN. Состояние журнала Security и чужих RDP-сеансов доступно в пределах прав служебной записи. MCP-операции остаются в режиме чтения.
+
+### Настройка Codex
+
+Добавьте в .codex\config.toml в домашней папке пользователя Codex следующий блок. На рабочем компьютере задайте переменную среды WINMCP_BEARER_TOKEN с тем же токеном и полностью перезапустите Codex, чтобы новый процесс получил переменную. На Windows можно сохранить её для текущего пользователя через PowerShell.
+
+~~~powershell
+$secret = Read-Host 'Введите токен WinMCP' -AsSecureString
+$token = [Net.NetworkCredential]::new('', $secret).Password
+[Environment]::SetEnvironmentVariable('WINMCP_BEARER_TOKEN', $token, 'User')
+Remove-Variable secret, token
+~~~
+
+~~~toml
+[mcp_servers.windows-server-diagnostics]
+url = "https://rds01.example.internal:8765/mcp/"
+bearer_token_env_var = "WINMCP_BEARER_TOKEN"
+startup_timeout_sec = 20
+tool_timeout_sec = 90
+~~~
+
+В Codex Desktop тот же адрес относится к типу Streamable HTTP. Через CLI сервер можно зарегистрировать командой codex mcp add windows-server-diagnostics --url URL --bearer-token-env-var WINMCP_BEARER_TOKEN. После запуска попросите Codex вызвать diagnose_rdp с target=local. [Настройка MCP в Codex](https://learn.chatgpt.com/docs/extend/mcp#configure-with-configtoml)
+
+Для ручной проверки с компьютера Codex выполните:
+
+~~~powershell
+$url = 'https://rds01.example.internal:8765/mcp/'
+$token = [Environment]::GetEnvironmentVariable('WINMCP_BEARER_TOKEN', 'User')
+if (-not $token) { throw 'Не задан WINMCP_BEARER_TOKEN для текущего пользователя' }
+$headers = @{
+    Authorization = 'Bearer ' + $token
+    Accept = 'application/json, text/event-stream'
+}
+$body = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"winmcp-check","version":"1"}}}'
+Invoke-RestMethod -Uri $url -Method Post -ContentType 'application/json' -Headers $headers -Body $body |
+    Select-Object -ExpandProperty result
+~~~
+
+Ожидается ответ с `protocolVersion` и `serverInfo`. Если соединение не устанавливается, проверьте DNS, доверие к сертификату и правило брандмауэра. Ответ `401` означает, что токен не передан или не совпадает; `404` означает, что нужно проверить точный путь `/mcp/`. После авторизации `GET` возвращает `405`: транспорт отвечает JSON на `POST` и не держит отдельный SSE-поток. [Спецификация Streamable HTTP](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#streamable-http)
+
+## Подключение по stdio
+
+Расположите файлы .ps1 из корня проекта в одной папке. Режим stdio используется по умолчанию; MCP-клиент запускает процесс и передаёт запросы через stdin.
 
 ~~~powershell
 powershell.exe -NoLogo -NoProfile -NonInteractive -File "C:\WinMCP\Start-WindowsDiagnosticsMcp.ps1"
@@ -66,4 +165,11 @@ powershell.exe -NoLogo -NoProfile -NonInteractive -File "C:\WinMCP\Start-Windows
 
 ## Проверка
 
-Файл tests\Test-WindowsDiagnosticsMcp.ps1 запускается во встроенном Windows PowerShell 5.1. Он проверяет stdio, вызовы диагностических инструментов, анализ и чтение временного файла. Параметр -Live дополнительно читает локальный System, каталог каналов и поставщиков, службы, задания и политики.
+Файл tests\Test-WindowsDiagnosticsMcp.ps1 запускается во встроенном Windows PowerShell 5.1. Он проверяет stdio, вызовы диагностических инструментов, анализ и чтение временного файла. Параметр -Live дополнительно читает локальный System, каталог каналов и поставщиков, службы, задания и политики. Файл tests\Test-WindowsDiagnosticsHttp.ps1 проверяет авторизацию, согласование протокола, список инструментов и вызов по HTTP на временном порту localhost.
+
+Запускайте из корня проекта:
+
+~~~powershell
+powershell.exe -NoProfile -File .\tests\Test-WindowsDiagnosticsMcp.ps1
+powershell.exe -NoProfile -File .\tests\Test-WindowsDiagnosticsHttp.ps1
+~~~
