@@ -15,16 +15,22 @@ Codex на рабочем компьютере обращается к Windows S
 ### Установка на Windows Server
 
 1. Скопируйте файлы Start-WindowsDiagnosticsMcp.ps1, McpHttpTransport.ps1, Collect-WindowsDiagnostics.ps1, Read-WindowsInventory.ps1 и IncidentAnalysis.ps1 в C:\WinMCP. Для диагностики одного сервера JSON-конфигурация не нужна. Если требуется чтение файловых журналов, укажите их каталоги в winmcp.config.json.
-2. Выберите служебную учётную запись Windows с необходимыми правами чтения. В PowerShell администратора зарезервируйте точный URL для этой записи. В командах ниже замените тестовые имя сервера, учётную запись и IP компьютера с Codex на реальные значения.
+2. Выберите служебную учётную запись Windows с правами чтения. В PowerShell администратора на Windows Server зарезервируйте URL и настройте входящее правило брандмауэра. Подставьте свои значения.
+
+- **`$serverUrl`**: URL самого Windows Server. Укажите DNS-имя сервера, указанное в его TLS-сертификате. Этот же URL указывается при запуске MCP и в настройках Codex.
+- **`$allowedClientIp`**: IP-адрес источника, которому сервер разрешит подключаться к порту 8765. При прямом подключении это IP рабочего компьютера, на котором запущен Codex. При подключении через VPN или NAT это адрес источника, который видит Windows Server.
+- **`$account`**: учётная запись Windows, под которой на сервере запускается процесс MCP.
+
+На Windows Server запускается MCP, а Codex работает на вашем рабочем компьютере.
 
 ~~~powershell
-$url = 'https://rds01.example.internal:8765/mcp/'
+$serverUrl = 'https://rds01.example.internal:8765/mcp/'
 $account = 'EXAMPLE\WinMcpSvc'
-$codexAddress = '192.0.2.25'
+$allowedClientIp = '192.0.2.25'
 
-netsh.exe http add urlacl "url=$url" "user=$account" listen=yes
+netsh.exe http add urlacl "url=$serverUrl" "user=$account" listen=yes
 
-New-NetFirewallRule -Name 'WinMcp-HTTP' -DisplayName 'WinMCP Streamable HTTP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress $codexAddress -Profile Domain,Private
+New-NetFirewallRule -Name 'WinMcp-HTTP' -DisplayName 'WinMCP Streamable HTTP' -Direction Inbound -Action Allow -Protocol TCP -LocalPort 8765 -RemoteAddress $allowedClientIp -Profile Domain,Private
 ~~~
 
 Используйте то же имя хоста, порт и завершающий слеш в резервировании Windows, в команде запуска и в Codex. Если правило для этого порта уже настроено, сверяйте его область с вашим сегментом управления. Для подключения с другого компьютера используйте HTTPS в сети управления или через VPN. Не открывайте порт в интернет. Установите в `LocalMachine\My` серверный сертификат с закрытым ключом и DNS-именем из URL. Убедитесь, что Codex доверяет этому сертификату. Перед запуском проверьте привязку и, если её ещё нет, создайте её из PowerShell администратора:
