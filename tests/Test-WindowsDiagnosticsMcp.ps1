@@ -45,6 +45,17 @@ function Read-Success($Response) {
 function Test-RdpSessionTimeline {
     function Get-WinEvent {
         param($FilterHashtable, $LogName, $FilterXPath, $MaxEvents)
+        if ($LogName -eq 'Security' -and $FilterXPath -match 'EventID=4800') {
+            $lockRecord = [PSCustomObject]@{
+                TimeCreated = ([DateTimeOffset]'2026-12-03T06:59:00Z').UtcDateTime
+                LogName = 'Security'; ProviderName = 'Microsoft-Windows-Security-Auditing'
+                Id = 4800; RecordId = 13; Level = 0; Properties = @()
+            }
+            $lockRecord | Add-Member -MemberType ScriptMethod -Name ToXml -Value {
+                '<Event><EventData><Data Name="TargetUserName">user1</Data><Data Name="TargetDomainName">EXAMPLE</Data><Data Name="SessionId">3</Data><Data Name="TargetLogonId">0x123</Data></EventData></Event>'
+            }
+            return $lockRecord
+        }
         if ($FilterHashtable.LogName -notlike '*LocalSessionManager/Operational') { return }
         $items = @(
             @{ id = 24; record = 17; seconds = 30; fields = @('EXAMPLE\user1', 3, '192.0.2.4') }
@@ -72,6 +83,12 @@ function Test-RdpSessionTimeline {
     Assert-True ($sessions.Count -eq 1 -and $sessions[0].session_id -eq 3) 'A local session was included in the remote timeline.'
     Assert-True (($sessions[0].stages.event_id -join ',') -eq '21,40,24' -and
         $sessions[0].stages[1].reason_code -eq 5) 'The timeline lost the raw disconnect code or sorted the stages incorrectly.'
+    $lock = $result.lock_history.events[0]
+    Assert-True ($lock.event_id -eq 4800 -and $lock.data.stage -eq 'session_locked' -and
+        $lock.data.session_id -eq 3 -and $lock.data.account -eq 'EXAMPLE\user1' -and
+        $lock.data.logon_id -eq '0x123' -and $lock.timestamp -match '^2026-12-03T06:59:00' -and
+        $result.lock_history.start_utc -match '^2026-12-03T05:02:00') 'Lock audit history lost its identity, time or extended window.'
+    Assert-True (4800 -notin $result.events.event_id) 'Lock history displaced the primary incident events.'
 }
 
 try {
@@ -207,6 +224,13 @@ try {
         $eventChecks = @($liveIncident.checks | Where-Object { $_.code -in @('event_log:System', 'event_log:Security') })
         Assert-True ($eventChecks.Count -eq 2 -and
             -not @($eventChecks | Where-Object { $_.data.error_id -match 'InvalidQuery|EventLogInvalidData' }).Count) 'An incident event query was invalid.'
+        $currentSession = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        if ($currentSession -gt 0) {
+            $wts = $liveIncident.checks | Where-Object code -eq 'rdp.session_state'
+            $ownSession = $wts.data.sessions | Where-Object session_id -eq $currentSession
+            Assert-True ($ownSession.lock_state -in @('locked', 'unlocked') -and
+                ($ownSession.account -split '\\')[-1] -ieq $env:USERNAME) 'WTS did not report the current session and account.'
+        }
     }
 
     $process.StandardInput.Close()

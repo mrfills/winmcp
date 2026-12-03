@@ -75,12 +75,13 @@ function Add-Tool($Name, $Description, $Properties, $Required = @()) {
     }
 }
 
-Add-Tool 'diagnose_rdp' 'Inspect RDP health. Set incident_at to investigate a black screen or disconnect on the server or the affected Windows client.' ($probeProperties + @{
+Add-Tool 'diagnose_rdp' 'Inspect RDP health and existing session lock status. Set incident_at to investigate a black screen or disconnect on the server or the affected Windows client.' ($probeProperties + @{
     incident_at = $dateSchema
     before_seconds = (New-IntegerSchema 1 1800 120)
     after_seconds = (New-IntegerSchema 0 1800 120)
     side = (New-EnumSchema @('server', 'client') 'server')
     session_id = (New-IntegerSchema 0 2147483647)
+    lock_history_minutes = (New-IntegerSchema 1 10080 180)
 })
 Add-Tool 'diagnose_active_directory' 'Inspect domain role, DC locator DNS, essential DC services, inbound replication, SYSVOL and directory events.' $probeProperties
 Add-Tool 'diagnose_dns' 'Inspect DNS settings and events. Optionally resolve a name through the default resolver or a supplied IP address.' ($probeProperties + @{

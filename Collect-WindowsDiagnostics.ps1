@@ -33,14 +33,15 @@ function Invoke-Probe($Code, [scriptblock]$Probe) {
 }
 
 function Read-Events($Channel, $Provider = @(), $Ids = @(), $Levels = @(), [switch]$OneC,
-    [string]$XPath, [scriptblock]$SelectRecord, [switch]$RdpDetails) {
+    [string]$XPath, [scriptblock]$SelectRecord, [switch]$RdpDetails,
+    $Destination = $events, [string]$CheckCode = ('event_log:' + $Channel), [int]$MaxRecords = $Request.max_events) {
     $filter = @{ LogName = $Channel; StartTime = $windowStart; EndTime = $windowEnd }
     if ($Provider.Count) { $filter.ProviderName = [string[]]$Provider }
     if ($Ids.Count) { $filter.Id = [int[]]$Ids }
     if ($Levels.Count) { $filter.Level = [int[]]$Levels }
-    $limit = $Request.max_events + 1
+    $limit = $MaxRecords + 1
     if ($OneC -or $SelectRecord) { $limit = 501 }
-    $code = 'event_log:' + $Channel
+    $code = $CheckCode
     try {
         $sample = if ($XPath) {
             @(Get-WinEvent -LogName $Channel -FilterXPath $XPath -MaxEvents $limit)
@@ -55,7 +56,7 @@ function Read-Events($Channel, $Provider = @(), $Ids = @(), $Levels = @(), [swit
             })
         }
         if ($SelectRecord) { $matched = @($matched | Where-Object -FilterScript $SelectRecord) }
-        foreach ($record in ($matched | Select-Object -First ($Request.max_events + 1))) {
+        foreach ($record in ($matched | Select-Object -First $MaxRecords)) {
             if (-not $record.TimeCreated) { continue }
             $eventRow = @{
                 timestamp = $record.TimeCreated.ToUniversalTime().ToString('o')
@@ -67,9 +68,9 @@ function Read-Events($Channel, $Provider = @(), $Ids = @(), $Levels = @(), [swit
                 try { $eventRow.data = Get-RdpEventDetails $record }
                 catch { $eventRow.data = @{ detail_error = $_.FullyQualifiedErrorId } }
             }
-            $events.Add($eventRow)
+            $Destination.Add($eventRow)
         }
-        $sampleLimited = $sample.Count -eq $limit
+        $sampleLimited = $sample.Count -eq $limit -or $matched.Count -gt $MaxRecords
         $status = if ($sampleLimited) { 'warning' } else { 'ok' }
         Add-Check $code $status 'Event log queried.' @{
             matched = $matched.Count; sample_limited = $sampleLimited
@@ -129,6 +130,13 @@ function Get-RdpEventDetails($Record) {
         'Microsoft-Windows-Security-Auditing' {
             $audit = @{}
             ([xml]$Record.ToXml()).Event.EventData.Data | ForEach-Object { $audit[[string]$_.Name] = $_.'#text' }
+            if ($Record.Id -in @(4800, 4801)) {
+                $details.stage = if ($Record.Id -eq 4800) { 'session_locked' } else { 'session_unlocked' }
+                $details.account = if ($audit.TargetDomainName) { $audit.TargetDomainName + '\' + $audit.TargetUserName } else { $audit.TargetUserName }
+                if ($audit.SessionId -match '^\d+$') { $details.session_id = [long]$audit.SessionId }
+                $details.logon_id = $audit.TargetLogonId
+                return $details
+            }
             $details.stage = if ($Record.Id -eq 4624) { 'remote_interactive_logon' } else { 'remote_interactive_logon_failed' }
             $details.account = if ($audit.TargetDomainName) { $audit.TargetDomainName + '\' + $audit.TargetUserName } else { $audit.TargetUserName }
             $details.source_address = $audit.IpAddress
@@ -151,6 +159,111 @@ function Get-RdpEventDetails($Record) {
         catch { $details.message_error = $_.FullyQualifiedErrorId }
     }
     $details
+}
+
+function Get-WtsNativeType {
+    $domain = [AppDomain]::CurrentDomain
+    $existing = $domain.GetAssemblies() | Where-Object { $_.GetName().Name -eq 'WinMcp.WtsReader' } |
+        Select-Object -First 1
+    if ($existing) {
+        $nativeType = $existing.GetType('WinMcp.WtsReader')
+        if ($nativeType) { return $nativeType }
+    }
+    $assembly = $domain.DefineDynamicAssembly([Reflection.AssemblyName]::new('WinMcp.WtsReader'),
+        [Reflection.Emit.AssemblyBuilderAccess]::Run)
+    $module = $assembly.DefineDynamicModule('WinMcp.WtsReader')
+    $builder = $module.DefineType('WinMcp.WtsReader', [Reflection.TypeAttributes]'Public, Abstract, Sealed')
+    $library = Join-Path ([Environment]::SystemDirectory) 'wtsapi32.dll'
+    $pointerRef = [IntPtr].MakeByRefType()
+    $intRef = [int].MakeByRefType()
+    $signatures = @(
+        @{ name = 'WTSEnumerateSessionsW'; result = [int]; parameters = @([IntPtr], [int], [int], $pointerRef, $intRef) }
+        @{ name = 'WTSQuerySessionInformationW'; result = [int]; parameters = @([IntPtr], [int], [int], $pointerRef, $intRef) }
+        @{ name = 'WTSFreeMemory'; result = [void]; parameters = @([IntPtr]) }
+    )
+    foreach ($signature in $signatures) {
+        $method = $builder.DefinePInvokeMethod($signature.name, $library,
+            [Reflection.MethodAttributes]'Public, Static, PinvokeImpl', [Reflection.CallingConventions]::Standard,
+            $signature.result, [type[]]$signature.parameters,
+            [Runtime.InteropServices.CallingConvention]::Winapi, [Runtime.InteropServices.CharSet]::Unicode)
+        $method.SetImplementationFlags($method.GetMethodImplementationFlags() -bor [Reflection.MethodImplAttributes]::PreserveSig)
+    }
+    $builder.CreateType()
+}
+
+function Get-RdpWtsSessions {
+    $native = Get-WtsNativeType
+    $sessions = [IntPtr]::Zero
+    $count = 0
+    if (-not $native::WTSEnumerateSessionsW([IntPtr]::Zero, 0, 1, [ref]$sessions, [ref]$count)) {
+        throw 'Windows did not provide the WTS session list to the current identity.'
+    }
+    $states = @('active', 'connected', 'connect_query', 'shadow', 'disconnected', 'idle', 'listen', 'reset', 'down', 'init')
+    $pointerSize = [IntPtr]::Size
+    try {
+        for ($index = 0; $index -lt $count; $index++) {
+            # WTS_SESSION_INFOW: DWORD, aligned pointer, then the connection state enum.
+            $entry = [IntPtr]::Add($sessions, 3 * $pointerSize * $index)
+            $id = [Runtime.InteropServices.Marshal]::ReadInt32($entry)
+            if ($id -le 0 -or ($null -ne $Request.session_id -and $id -ne $Request.session_id)) { continue }
+            $connection = [Runtime.InteropServices.Marshal]::ReadInt32($entry, 2 * $pointerSize)
+            if ($connection -eq 6) { continue }
+            $stationPtr = [Runtime.InteropServices.Marshal]::ReadIntPtr($entry, $pointerSize)
+            $row = @{
+                session_id = $id; station = [Runtime.InteropServices.Marshal]::PtrToStringUni($stationPtr)
+                connection_state = if ($connection -ge 0 -and $connection -lt $states.Count) { $states[$connection] } else { 'unknown' };
+                lock_state = 'unknown'; account = $null
+            }
+            $info = [IntPtr]::Zero
+            $length = 0
+            # WTSSessionInfoEx is class 25. Its level-1 union begins at offset 8 in WTSINFOEXW.
+            if ($native::WTSQuerySessionInformationW([IntPtr]::Zero, $id, 25, [ref]$info, [ref]$length)) {
+                try {
+                    if ($length -ge 164 -and [Runtime.InteropServices.Marshal]::ReadInt32($info) -eq 1 -and
+                        [Runtime.InteropServices.Marshal]::ReadInt32($info, 8) -eq $id) {
+                        $flags = [Runtime.InteropServices.Marshal]::ReadInt32($info, 16)
+                        $currentState = [Runtime.InteropServices.Marshal]::ReadInt32($info, 12)
+                        if ($currentState -ge 0 -and $currentState -lt $states.Count) {
+                            $row.connection_state = $states[$currentState]
+                        }
+                        if ($flags -eq 0) { $row.lock_state = 'locked' }
+                        if ($flags -eq 1) { $row.lock_state = 'unlocked' }
+                        $unicodeUser = [Runtime.InteropServices.Marshal]::PtrToStringUni([IntPtr]::Add($info, 86), 21).Split([char]0)[0]
+                        $unicodeDomain = [Runtime.InteropServices.Marshal]::PtrToStringUni([IntPtr]::Add($info, 128), 18).Split([char]0)[0]
+                        if ($unicodeUser) {
+                            $row.account = if ($unicodeDomain) { $unicodeDomain + '\' + $unicodeUser } else { $unicodeUser }
+                        }
+                    }
+                }
+                finally { $native::WTSFreeMemory($info) }
+            }
+            $row
+        }
+    }
+    finally { $native::WTSFreeMemory($sessions) }
+}
+
+function Read-RdpSessionLocks {
+    Invoke-Probe 'rdp.session_state' {
+        $rows = @(Get-RdpWtsSessions | Select-Object -First 101)
+        $unknown = @($rows | Where-Object { $_.lock_state -eq 'unknown' }).Count
+        $status = if ($unknown -or $rows.Count -gt 100) { 'warning' } else { 'ok' }
+        Add-Check 'rdp.session_state' $status 'Current connection and lock state are separate WTS properties.' @{
+            sessions = @($rows | Select-Object -First 100)
+            unknown_lock_states = $unknown; truncated = $rows.Count -gt 100
+        }
+    }
+    $end = $windowEnd.ToString('o')
+    $historyMinutes = if ($Request.lock_history_minutes) { $Request.lock_history_minutes } else { 180 }
+    $start = $windowEnd.AddMinutes(-$historyMinutes).ToString('o')
+    $xpath = "*[System[(EventID=4800 or EventID=4801) and TimeCreated[@SystemTime >= '$start' and @SystemTime <= '$end']]]"
+    if ($null -ne $Request.session_id) { $xpath += " and *[EventData[Data[@Name='SessionId']='$($Request.session_id)']]" }
+    $history = New-Object 'System.Collections.Generic.List[object]'
+    Read-Events 'Security' -XPath $xpath -RdpDetails -Destination $history -CheckCode 'rdp.lock_history' -MaxRecords 80
+    $state.lock_history = @{
+        start_utc = $start; end_utc = $end
+        events = @($history | Sort-Object -Property { $_.timestamp }, { $_.record_id })
+    }
 }
 
 function Read-RdpIncidentSources {
@@ -375,6 +488,29 @@ switch ($Request.profile) {
                 rules = @($rules | Select-Object -First 30 Name, Enabled, Profile, Direction, Action)
             }
         }
+        Invoke-Probe 'rdp.session_policy' {
+            $serverPath = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server'
+            $listener = Get-ItemProperty -LiteralPath (Join-Path $serverPath 'WinStations\RDP-Tcp')
+            $serverSettings = Get-ItemProperty -LiteralPath $serverPath
+            $policyPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+            $computerPolicy = if (Test-Path -LiteralPath $policyPath) { Get-ItemProperty -LiteralPath $policyPath }
+            $systemPolicyPath = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+            $systemPolicy = if (Test-Path -LiteralPath $systemPolicyPath) { Get-ItemProperty -LiteralPath $systemPolicyPath }
+            Add-Check 'rdp.session_policy' 'ok' 'Host configuration and machine policy values for RDP session reuse and time limits.' @{
+                local_single_session_per_user = $serverSettings.fSingleSessionPerUser
+                policy_single_session_per_user = $computerPolicy.fSingleSessionPerUser
+                machine_inactivity_lock_seconds = $systemPolicy.InactivityTimeoutSecs
+                listener_limits_ms = @{
+                    active = $listener.MaxConnectionTime; idle = $listener.MaxIdleTime
+                    disconnected = $listener.MaxDisconnectionTime
+                }
+                policy_limits_ms = @{
+                    active = $computerPolicy.MaxConnectionTime; idle = $computerPolicy.MaxIdleTime
+                    disconnected = $computerPolicy.MaxDisconnectionTime
+                }
+            }
+        }
+        Read-RdpSessionLocks
         if ($incidentAt) { Read-RdpIncidentSources }
         else {
             Read-Events 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational'
@@ -541,8 +677,10 @@ $report = @{
     checks = $checks.ToArray()
     events = $selectedEvents
     events_truncated = ($sorted.Count -gt $Request.max_events -or
-        @($checks | Where-Object { $_.data.sample_limited -or $_.code -eq 'sql.event_scope' }).Count -gt 0)
+        @($checks | Where-Object { ($_.data.sample_limited -and $_.code -like 'event_log:*') -or
+            $_.code -eq 'sql.event_scope' }).Count -gt 0)
 }
+if ($state.lock_history) { $report.lock_history = $state.lock_history }
 if ($incidentAt) {
     $report.incident = @{
         at = $incidentAt.ToString('o'); side = $Request.side
