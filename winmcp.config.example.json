@@ -1,0 +1,15 @@
+{
+  "hosts": {
+    "dc01": "dc01.example.internal",
+    "rds01": "rds01.example.internal",
+    "sql01": "sql01.example.internal",
+    "app01": "app01.example.internal"
+  },
+  "log_roots": {
+    "windows": "C:\\Windows\\Logs",
+    "event_archives": "D:\\Diagnostics\\EventArchives",
+    "one_c": "D:\\Logs\\1C",
+    "sql": "D:\\Logs\\SQL"
+  },
+  "tss_root": "C:\\MS_DATA"
+}
